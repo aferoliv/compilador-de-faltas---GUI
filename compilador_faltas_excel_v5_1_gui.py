@@ -18,7 +18,6 @@ from collections import defaultdict, OrderedDict
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.table import Table, TableStyleInfo
 
 try:
     import pandas as pd
@@ -35,7 +34,7 @@ def setup_logging(saida_dir: str):
         saida_dir = os.getcwd()
     log_path = os.path.join(saida_dir, LOG_FILENAME)
     logging.basicConfig(
-        level=logging.INFO,
+        level=logging.DEBUG,  # Changed to DEBUG to see debug messages
         format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[
             logging.FileHandler(log_path, encoding="utf-8"),
@@ -100,27 +99,13 @@ def autofit_columns(ws, min_w=12, max_w=50):
             max_len = max(max_len, len(str(v)))
         ws.column_dimensions[letter].width = max(min_w, min(max_len + 2, max_w))
 
-def freeze_autofilter(ws, header_row: int = 1):
+def _wb_finalize_sheet(ws, header_row=1):
+    """Finaliza a formatação da planilha - apenas congelamento de painéis"""
     try:
-        if ws.max_row and ws.max_row >= header_row + 1 and ws.max_column and ws.max_column >= 1:
-            ws.auto_filter.ref = ws.dimensions
+        # Apenas congela o painel na primeira linha de dados
         ws.freeze_panes = ws.cell(row=header_row+1, column=1)
-    except Exception:
-        pass
-
-from openpyxl.worksheet.table import Table, TableStyleInfo
-def _wb_add_table(ws, header_row=1):
-    try:
-        min_rows = header_row + 1
-        if ws.max_row and ws.max_row >= min_rows and ws.max_column and ws.max_column >= 1:
-            ref = ws.dimensions
-            table = Table(displayName=f"T_{ws.title.replace(' ', '_')}", ref=ref)
-            style = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False)
-            table.tableStyleInfo = style
-            ws.add_table(table)
-    except Exception:
-        pass
-    freeze_autofilter(ws, header_row)
+    except Exception as e:
+        logging.warning("Erro ao congelar painel: %s", e)
 
 import shutil, tempfile
 def safe_save_workbook(wb, desired_path: str) -> str:
@@ -248,26 +233,63 @@ def load_classlist(path: str):
     if path is None or not os.path.exists(path): return OrderedDict()
     ext = os.path.splitext(path)[1].lower(); dados = []
     try:
+        logging.info("Carregando lista de turma: %s", path)
         if ext in (".csv",".txt"):
             with open(path, 'r', encoding='utf-8-sig', newline='') as f:
                 sample = f.read(4096); f.seek(0)
                 delim = guess_delimiter(sample)
+                logging.info("Detectado delimitador: '%s'", delim)
                 rdr = csv.DictReader(f, delimiter=delim); dados = list(rdr)
         elif ext in (".xlsx",".xls"):
             if pd is None: raise RuntimeError("Pandas não disponível para ler Excel.")
             df = pd.read_excel(path, dtype=str); dados = df.to_dict(orient="records")
+            logging.info("Arquivo Excel lido com %d linhas", len(dados))
         else:
             raise RuntimeError("Formato de lista não suportado: %s" % ext)
+        
+        # Debug: mostrar primeiras linhas
+        logging.info("Primeiras 3 linhas do arquivo:")
+        for i, row in enumerate(dados[:3]):
+            logging.info("  Linha %d: %s", i+1, dict(row))
+        
         out = OrderedDict()
         for row in dados:
             keys = {str(k).strip().lower(): (row[k] if row[k] is not None else "") for k in row.keys() if k}
             mat = None
-            for k in ("matrícula","matricula","id","registro"):
-                if k in keys: mat = str(keys[k]).strip(); break
+            for k in ("matrícula","matricula","id","registro","número de identificação","numero de identificacao"):
+                if k in keys: 
+                    mat = str(keys[k]).strip()
+                    logging.info("Matrícula encontrada: %s (coluna: %s)", mat, k)
+                    break
+            
             nome = ""
             for k in ("nome","aluno","estudante"):
-                if k in keys: nome = str(keys[k]).strip(); break
-            if mat: out[mat] = nome
+                if k in keys: 
+                    nome = str(keys[k]).strip()
+                    break
+            
+            # Se não encontrou nome completo, tenta combinar Nome + Sobrenome
+            if not nome:
+                nome_parts = []
+                if 'nome' in keys and keys['nome']:
+                    nome_parts.append(str(keys['nome']).strip())
+                if 'sobrenome' in keys and keys['sobrenome']:
+                    nome_parts.append(str(keys['sobrenome']).strip())
+                if nome_parts:
+                    nome = ' '.join(nome_parts)
+            
+            turma = ""
+            for k in ("turma","classe","disciplina","curso","grupos","grupo"):
+                if k in keys: 
+                    turma = str(keys[k]).strip()
+                    logging.info("Turma encontrada: %s (coluna: %s) para %s", turma, k, mat)
+                    break
+            
+            if mat: 
+                out[mat] = {
+                    'nome': nome,
+                    'turma': turma
+                }
         logging.info("Lista de turma carregada: %d alunos", len(out)); return out
     except Exception as e:
         logging.error("Erro ao ler lista de turma '%s': %s", path, e); return OrderedDict()
@@ -334,20 +356,92 @@ class CompiladorFaltasCore:
 
     def _processar_linha(self, linha: dict, data_id: str, turma_from_name: str):
         try:
+            logging.debug("DEBUG _processar_linha: Iniciando processamento da linha: %s", linha)
+            
             matricula = None
             for key in ('Matrícula','Matricula','matrícula','matricula','ID','id','Registro','registro'):
                 if key in linha and linha[key]: matricula = str(linha[key]).strip(); break
+            logging.debug("DEBUG _processar_linha: Matrícula encontrada: %s", matricula)
             if not matricula: return
 
             nome = ""
             for key in ('Nome','nome','Aluno','aluno','Estudante','estudante'):
                 if key in linha and linha[key]: nome = str(linha[key]).strip(); break
-            if not nome and self.lista_turma and matricula in self.lista_turma: nome = self.lista_turma[matricula]
+            logging.debug("DEBUG _processar_linha: Nome encontrado: %s", nome)
+            
+            # Se não encontrou nome, busca na lista de turma
+            if not nome and self.lista_turma and matricula in self.lista_turma: 
+                logging.debug("DEBUG _processar_linha: Buscando nome na lista_turma para matrícula %s", matricula)
+                if isinstance(self.lista_turma[matricula], dict):
+                    nome = self.lista_turma[matricula].get('nome', '')
+                    logging.debug("DEBUG _processar_linha: Nome encontrado na lista_turma (dict): %s", nome)
+                else:
+                    nome = str(self.lista_turma[matricula])  # compatibilidade com formato antigo
+                    logging.debug("DEBUG _processar_linha: Nome encontrado na lista_turma (str): %s", nome)
+            
+            # Se ainda não encontrou nome, tenta buscar com correspondência numérica
+            if not nome and self.lista_turma:
+                # Tenta buscar a matrícula com prefixo "ES"
+                matricula_com_es = f"ES{matricula}"
+                if matricula_com_es in self.lista_turma:
+                    logging.debug("DEBUG _processar_linha: Tentando busca de nome com prefixo ES: %s", matricula_com_es)
+                    if isinstance(self.lista_turma[matricula_com_es], dict):
+                        nome = self.lista_turma[matricula_com_es].get('nome', '')
+                        logging.debug("DEBUG _processar_linha: Nome encontrado com prefixo ES: %s", nome)
+                
+                # Se ainda não encontrou, tenta correspondência numérica
+                if not nome:
+                    for mat_lista, dados_lista in self.lista_turma.items():
+                        mat_lista_limpa = ''.join(filter(str.isdigit, str(mat_lista)))
+                        matricula_limpa = ''.join(filter(str.isdigit, str(matricula)))
+                        
+                        if mat_lista_limpa == matricula_limpa and mat_lista_limpa:
+                            logging.debug("DEBUG _processar_linha: Correspondência de nome encontrada: %s ↔ %s", matricula, mat_lista)
+                            if isinstance(dados_lista, dict):
+                                nome = dados_lista.get('nome', '')
+                                logging.debug("DEBUG _processar_linha: Nome encontrado por correspondência numérica: %s", nome)
+                                break
 
             turma = ""
-            for key in ('Turma','turma','Classe','classe','Disciplina','disciplina','Curso','curso','Materia','materia','Matéria','matéria','Subject','subject','Class','class'):
+            for key in ('Turma','turma','Classe','classe','Disciplina','disciplina','Grupos','grupos','Grupo','grupo'):
                 if key in linha and linha[key]: turma = str(linha[key]).strip(); break
-            if not turma: turma = turma_from_name or self.turma_padrao or ""
+            logging.debug("DEBUG _processar_linha: Turma encontrada diretamente na linha: %s", turma)
+            
+            # Se não encontrou turma, busca na lista de turma
+            if not turma and self.lista_turma and matricula in self.lista_turma:
+                logging.debug("DEBUG _processar_linha: Buscando turma na lista_turma para matrícula %s", matricula)
+                if isinstance(self.lista_turma[matricula], dict):
+                    turma = self.lista_turma[matricula].get('turma', '')
+                    logging.debug("DEBUG _processar_linha: Turma encontrada na lista_turma: %s", turma)
+            
+            # Se ainda não encontrou, tenta buscar sem prefixos (ES, etc.)
+            if not turma and self.lista_turma:
+                # Tenta buscar a matrícula com prefixo "ES"
+                matricula_com_es = f"ES{matricula}"
+                if matricula_com_es in self.lista_turma:
+                    logging.debug("DEBUG _processar_linha: Tentando busca com prefixo ES: %s", matricula_com_es)
+                    if isinstance(self.lista_turma[matricula_com_es], dict):
+                        turma = self.lista_turma[matricula_com_es].get('turma', '')
+                        logging.debug("DEBUG _processar_linha: Turma encontrada com prefixo ES: %s", turma)
+                
+                # Se ainda não encontrou, tenta buscar removendo prefixos da lista
+                if not turma:
+                    for mat_lista, dados_lista in self.lista_turma.items():
+                        # Remove prefixos como ES, UFV, etc. para comparar só os números
+                        mat_lista_limpa = ''.join(filter(str.isdigit, str(mat_lista)))
+                        matricula_limpa = ''.join(filter(str.isdigit, str(matricula)))
+                        
+                        if mat_lista_limpa == matricula_limpa and mat_lista_limpa:
+                            logging.debug("DEBUG _processar_linha: Correspondência encontrada: %s ↔ %s", matricula, mat_lista)
+                            if isinstance(dados_lista, dict):
+                                turma = dados_lista.get('turma', '')
+                                logging.debug("DEBUG _processar_linha: Turma encontrada por correspondência numérica: %s", turma)
+                                break
+            
+            # Se ainda não tem turma, usa turma do nome do arquivo ou padrão
+            if not turma: 
+                turma = turma_from_name or self.turma_padrao or ""
+                logging.debug("DEBUG _processar_linha: Usando turma padrão/arquivo: %s", turma)
             
             # Log para debug - pode remover depois
             if not turma:
@@ -389,20 +483,37 @@ class CompiladorFaltasCore:
                     'semana_iso': semana_iso,
                     'etiqueta_semana': etiqueta
                 }
+                logging.debug("DEBUG _processar_linha: Record criado: %s", rec)
                 self.dados_permanencia.append(rec)
                 if permanencia >= self.limiar:
-                    self.dados_presenca[matricula].append({'data': data_id,'nome': nome,'turma': turma,
-                                                           'tempo_permanencia': permanencia,'presente': True})
+                    presenca_rec = {'data': data_id,'nome': nome,'turma': turma,
+                                   'tempo_permanencia': permanencia,'presente': True}
+                    logging.debug("DEBUG _processar_linha: Record de presença criado: %s", presenca_rec)
+                    self.dados_presenca[matricula].append(presenca_rec)
         except Exception as e:
             logging.warning("Erro ao processar linha: %s | Erro: %s", linha, e)
 
     def _gerar_resumo_presencas(self, wb):
         ws = wb.create_sheet("Resumo de Presenças")
-        ws.append(["Matrícula","Nome","Número de Presenças (≥ {} min)".format(self.limiar)])
+        ws.append(["Matrícula","Nome","Turma","Número de Presenças (≥ {} min)".format(self.limiar)])
         for matricula in sorted(self.dados_presenca.keys()):
             presencas = self.dados_presenca[matricula]; num = len(presencas)
-            nome = presencas[0].get('nome',"") if presencas else ""; ws.append([matricula, nome, num])
-        format_header(ws, 1); autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+            nome = presencas[0].get('nome',"") if presencas else ""
+            turma = presencas[0].get('turma',"") if presencas else ""
+            
+            # Se não tem nome/turma, busca na lista de referência
+            if not nome and self.lista_turma and matricula in self.lista_turma:
+                if isinstance(self.lista_turma[matricula], dict):
+                    nome = self.lista_turma[matricula].get('nome', '')
+                else:
+                    nome = str(self.lista_turma[matricula])
+            
+            if not turma and self.lista_turma and matricula in self.lista_turma:
+                if isinstance(self.lista_turma[matricula], dict):
+                    turma = self.lista_turma[matricula].get('turma', '')
+            
+            ws.append([matricula, nome, turma, num])
+        format_header(ws, 1); autofit_columns(ws); _wb_finalize_sheet(ws, header_row=1); return ws
 
     def _gerar_detalhamento(self, wb):
         ws = wb.create_sheet("Detalhamento de Permanência")
@@ -413,24 +524,108 @@ class CompiladorFaltasCore:
         format_header(ws, 1)
         for col in (4,5,6,7,8,10):
             for r in range(2, ws.max_row+1): ws.cell(row=r, column=col).alignment = Alignment(horizontal="center")
-        autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+        autofit_columns(ws); _wb_finalize_sheet(ws, header_row=1); return ws
 
     def _gerar_mapa_presencas(self, wb):
+        logging.debug("DEBUG _gerar_mapa_presencas: Iniciando geração do mapa de presenças")
         datas = sorted(self.datas_processadas)
         alunos = sorted(set(list(self.dados_presenca.keys()) + [d['matricula'] for d in self.dados_permanencia]))
+        logging.debug("DEBUG _gerar_mapa_presencas: %d alunos encontrados: %s", len(alunos), alunos[:5])
+        
         pres_set = set(); nome_por_mat = {}; turma_por_mat = {}
+        
+        # Coletar nomes e turmas dos dados processados
         for mat, entradas in self.dados_presenca.items():
             for e in entradas:
                 pres_set.add((mat, e['data']))
-                if e.get('turma'): turma_por_mat[mat] = e['turma']
+                if e.get('turma'): 
+                    turma_por_mat[mat] = e['turma']
+                    logging.debug("DEBUG _gerar_mapa_presencas: Turma obtida de dados_presenca para %s: %s", mat, e['turma'])
                 if e.get('nome'): nome_por_mat[mat] = e['nome']
         for r in self.dados_permanencia:
             if r.get('nome') and r['matricula'] not in nome_por_mat: nome_por_mat[r['matricula']] = r['nome']
-            if r.get('turma') and r['matricula'] not in turma_por_mat: turma_por_mat[r['matricula']] = r['turma']
+            if r.get('turma') and r['matricula'] not in turma_por_mat: 
+                turma_por_mat[r['matricula']] = r['turma']
+                logging.debug("DEBUG _gerar_mapa_presencas: Turma obtida de dados_permanencia para %s: %s", r['matricula'], r['turma'])
+        
+        logging.debug("DEBUG _gerar_mapa_presencas: Turmas coletadas até agora: %s", turma_por_mat)
+        
+        # Completar dados faltantes consultando a lista de turma
+        for mat in alunos:
+            if mat not in nome_por_mat or not nome_por_mat[mat]:
+                if self.lista_turma and mat in self.lista_turma:
+                    if isinstance(self.lista_turma[mat], dict):
+                        nome_por_mat[mat] = self.lista_turma[mat].get('nome', '')
+                        logging.debug("DEBUG _gerar_mapa_presencas: Nome obtido da lista_turma para %s: %s", mat, nome_por_mat[mat])
+                    else:
+                        nome_por_mat[mat] = str(self.lista_turma[mat])
+                        logging.debug("DEBUG _gerar_mapa_presencas: Nome obtido da lista_turma (str) para %s: %s", mat, nome_por_mat[mat])
+                
+                # Se ainda não encontrou nome, tenta correspondência numérica
+                if mat not in nome_por_mat or not nome_por_mat[mat]:
+                    # Tenta buscar a matrícula com prefixo "ES"
+                    matricula_com_es = f"ES{mat}"
+                    if self.lista_turma and matricula_com_es in self.lista_turma:
+                        logging.debug("DEBUG _gerar_mapa_presencas: Tentando busca de nome com prefixo ES para %s: %s", mat, matricula_com_es)
+                        if isinstance(self.lista_turma[matricula_com_es], dict):
+                            nome_por_mat[mat] = self.lista_turma[matricula_com_es].get('nome', '')
+                            logging.debug("DEBUG _gerar_mapa_presencas: Nome encontrado com prefixo ES para %s: %s", mat, nome_por_mat[mat])
+                    
+                    # Se ainda não encontrou, tenta correspondência numérica
+                    if mat not in nome_por_mat or not nome_por_mat[mat]:
+                        if self.lista_turma:
+                            for mat_lista, dados_lista in self.lista_turma.items():
+                                mat_lista_limpa = ''.join(filter(str.isdigit, str(mat_lista)))
+                                mat_limpa = ''.join(filter(str.isdigit, str(mat)))
+                                
+                                if mat_lista_limpa == mat_limpa and mat_limpa:
+                                    logging.debug("DEBUG _gerar_mapa_presencas: Correspondência de nome encontrada para %s ↔ %s", mat, mat_lista)
+                                    if isinstance(dados_lista, dict):
+                                        nome_por_mat[mat] = dados_lista.get('nome', '')
+                                        logging.debug("DEBUG _gerar_mapa_presencas: Nome encontrado por correspondência numérica para %s: %s", mat, nome_por_mat[mat])
+                                        break
+            
+            if mat not in turma_por_mat or not turma_por_mat[mat]:
+                if self.lista_turma and mat in self.lista_turma:
+                    if isinstance(self.lista_turma[mat], dict):
+                        turma_encontrada = self.lista_turma[mat].get('turma', '')
+                        turma_por_mat[mat] = turma_encontrada
+                        logging.debug("DEBUG _gerar_mapa_presencas: Turma obtida da lista_turma para %s: %s", mat, turma_encontrada)
+                
+                # Se ainda não encontrou, tenta buscar com prefixos/correspondência numérica
+                if mat not in turma_por_mat or not turma_por_mat[mat]:
+                    # Tenta buscar a matrícula com prefixo "ES"
+                    matricula_com_es = f"ES{mat}"
+                    if self.lista_turma and matricula_com_es in self.lista_turma:
+                        logging.debug("DEBUG _gerar_mapa_presencas: Tentando busca com prefixo ES para %s: %s", mat, matricula_com_es)
+                        if isinstance(self.lista_turma[matricula_com_es], dict):
+                            turma_encontrada = self.lista_turma[matricula_com_es].get('turma', '')
+                            turma_por_mat[mat] = turma_encontrada
+                            logging.debug("DEBUG _gerar_mapa_presencas: Turma encontrada com prefixo ES para %s: %s", mat, turma_encontrada)
+                    
+                    # Se ainda não encontrou, tenta correspondência numérica
+                    if mat not in turma_por_mat or not turma_por_mat[mat]:
+                        if self.lista_turma:
+                            for mat_lista, dados_lista in self.lista_turma.items():
+                                # Remove prefixos para comparar só os números
+                                mat_lista_limpa = ''.join(filter(str.isdigit, str(mat_lista)))
+                                mat_limpa = ''.join(filter(str.isdigit, str(mat)))
+                                
+                                if mat_lista_limpa == mat_limpa and mat_limpa:
+                                    logging.debug("DEBUG _gerar_mapa_presencas: Correspondência numérica encontrada para %s ↔ %s", mat, mat_lista)
+                                    if isinstance(dados_lista, dict):
+                                        turma_encontrada = dados_lista.get('turma', '')
+                                        turma_por_mat[mat] = turma_encontrada
+                                        logging.debug("DEBUG _gerar_mapa_presencas: Turma encontrada por correspondência numérica para %s: %s", mat, turma_encontrada)
+                                        break
+        
+        logging.debug("DEBUG _gerar_mapa_presencas: Turmas finais: %s", turma_por_mat)
+        
         ws = wb.create_sheet("Mapa de Presenças")
         header = ["Matrícula","Nome","Turma"] + datas + ["Total Presenças","Total Faltas","% Presença"]; ws.append(header)
         for mat in alunos:
             nome = nome_por_mat.get(mat, ""); turma = turma_por_mat.get(mat, "")
+            logging.debug("DEBUG _gerar_mapa_presencas: Escrevendo linha para matrícula %s - Nome: %s, Turma: %s", mat, nome, turma)
             linha = [mat, nome, turma]; pres_count = 0
             for d in datas:
                 presenca = 'P' if (mat, d) in pres_set else 'F'
@@ -442,12 +637,12 @@ class CompiladorFaltasCore:
         format_header(ws, 1)
         for col_idx in range(4, 4 + len(datas) + 3):
             for row_idx in range(2, ws.max_row + 1): ws.cell(row=row_idx, column=col_idx).alignment = Alignment(horizontal="center")
-        autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+        autofit_columns(ws); _wb_finalize_sheet(ws, header_row=1); return ws
 
     def _gerar_datas(self, wb):
         ws = wb.create_sheet("Datas Processadas"); ws.append(["#","Identificador de Data/Arquivo"])
         for i, d in enumerate(sorted(self.datas_processadas), start=1): ws.append([i, d])
-        format_header(ws, 1); autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+        format_header(ws, 1); autofit_columns(ws); _wb_finalize_sheet(ws, header_row=1); return ws
 
     def _gerar_pivot_semanal(self, wb):
         semanas = sorted([r['etiqueta_semana'] for r in self.dados_permanencia if r.get('etiqueta_semana')])
@@ -468,7 +663,7 @@ class CompiladorFaltasCore:
         format_header(ws, 1)
         for col_idx in range(4, 4 + len(semanas) + 1):
             for row_idx in range(2, ws.max_row + 1): ws.cell(row=row_idx, column=col_idx).alignment = Alignment(horizontal="center")
-        autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+        autofit_columns(ws); _wb_finalize_sheet(ws, header_row=1); return ws
 
     def export_csv_concatenado(self, desired_csv_path: str | None) -> str:
         headers = ["Matrícula","Nome","Turma","Data","Semana ISO","Entrada","Saída","Tempo de Permanência (min)"]
@@ -493,6 +688,19 @@ class CompiladorFaltasCore:
     def gerar_relatorios(self, arquivo_saida_xlsx: str | None = None, arquivo_saida_csv: str | None = None):
         if arquivo_saida_xlsx is None:
             arquivo_saida_xlsx = os.path.join(self.pasta_arquivos, "relatorios_faltas_v5.xlsx")
+        
+        # Verificar se há dados de turma disponíveis
+        turmas_encontradas = any(r.get('turma') for r in self.dados_permanencia)
+        if not turmas_encontradas and not self.lista_turma:
+            logging.warning("⚠️  ATENÇÃO: Nenhuma informação de turma encontrada!")
+            logging.warning("   Para incluir turmas nos relatórios:")
+            logging.warning("   1. Carregue um arquivo com lista de alunos no campo 'Lista de turma'")
+            logging.warning("   2. Ou defina uma 'Turma padrão'")
+            logging.warning("   3. Ou use 'Regex Turma' para extrair do nome dos arquivos")
+        elif not turmas_encontradas and self.lista_turma:
+            logging.warning("⚠️  ATENÇÃO: Lista de turma carregada, mas as matrículas não correspondem!")
+            logging.warning("   Verifique se as matrículas na lista coincidem com as dos arquivos de permanência")
+        
         csv_final = self.export_csv_concatenado(arquivo_saida_csv)
         logging.info("Gerando XLSX: %s", arquivo_saida_xlsx)
         wb = Workbook()
@@ -523,6 +731,9 @@ class AppGUI(tk.Tk):
         self.geometry("860x480")
         self.minsize(760, 380)
         self.resizable(True, True)
+        
+        # Variável para armazenar a pasta de saída
+        self._pasta_saida = None
 
         # Menu
         menubar = tk.Menu(self)
@@ -612,10 +823,11 @@ class AppGUI(tk.Tk):
     def _update_output_paths(self, folder):
         """Atualiza os caminhos de saída para usar a pasta selecionada"""
         if folder:
-            xlsx_path = os.path.join(folder, "relatorios_faltas_v5.xlsx")
-            csv_path = os.path.join(folder, "relatorios_faltas_v5.csv")
-            self.var_saida_xlsx.set(xlsx_path)
-            self.var_saida_csv.set(csv_path)
+            # Mostra apenas o nome do arquivo, sem o caminho
+            self.var_saida_xlsx.set("relatorios_faltas_v5.xlsx")
+            self.var_saida_csv.set("relatorios_faltas_v5.csv")
+            # Armazena a pasta internamente para uso posterior
+            self._pasta_saida = folder
 
     def _browse_lista(self):
         fpath = filedialog.askopenfilename(title="Selecione a lista de turma (CSV/XLSX)",
@@ -685,9 +897,17 @@ class AppGUI(tk.Tk):
         
         # Se os campos de saída estiverem vazios, usa a pasta de entrada como padrão
         if not saida_xlsx:
-            saida_xlsx = os.path.join(pasta, "relatorios_faltas_v5.xlsx")
+            saida_xlsx = "relatorios_faltas_v5.xlsx"
         if not saida_csv:
-            saida_csv = os.path.join(pasta, "relatorios_faltas_v5.csv")
+            saida_csv = "relatorios_faltas_v5.csv"
+            
+        # Se os caminhos não são absolutos, usa a pasta de entrada ou a pasta armazenada
+        if not os.path.isabs(saida_xlsx):
+            pasta_saida = self._pasta_saida if hasattr(self, '_pasta_saida') and self._pasta_saida else pasta
+            saida_xlsx = os.path.join(pasta_saida, saida_xlsx)
+        if not os.path.isabs(saida_csv):
+            pasta_saida = self._pasta_saida if hasattr(self, '_pasta_saida') and self._pasta_saida else pasta
+            saida_csv = os.path.join(pasta_saida, saida_csv)
 
         setup_logging(pasta)
 
