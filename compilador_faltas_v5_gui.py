@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Compilador de Faltas – v5 (GUI com filtro de datas + CSV)
+Novidades:
+1) Campos na GUI para Data Início e Data Fim (dd/mm/aa ou dd/mm/aaaa) para filtrar arquivos por data.
+2) Processa somente arquivos .txt e .csv (já era o padrão, reforçado).
+3) Antes de salvar o .xlsx, salva um .csv (separado por ;) com as colunas:
+   Matrícula, Nome, Turma, Data, Semana ISO, Entrada, Saída, Tempo de Permanência (min)
+
+Mantém:
+- Turma, Ano/Semana ISO no detalhamento
+- Pivot "Permanência por Semana" (colunas por semana)
+- Salvamento seguro (temp → destino; fallback para Desktop), e Tabela/AutoFiltro só quando há dados.
+
+Autor: ChatGPT (GPT-5 Thinking)
+Data: 2025-09-07
+"""
+import os, re, csv, glob, json, logging, shutil, tempfile, tkinter as tk
+from tkinter import filedialog, messagebox
+from datetime import datetime, date
+from collections import defaultdict, OrderedDict
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.table import Table, TableStyleInfo
+
+try:
+    import pandas as pd
+except Exception:
+    pd = None
+
+LOG_FILENAME = "compilador_faltas.log"
+
+
+# ---------------------- Utilidades de IO/Excel ----------------------
+def setup_logging(saida_dir: str):
+    try:
+        os.makedirs(saida_dir, exist_ok=True)
+    except Exception:
+        saida_dir = os.getcwd()
+    log_path = os.path.join(saida_dir, LOG_FILENAME)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler()
+        ]
+    )
+    logging.info("Log inicializado em: %s", log_path)
+
+
+def guess_delimiter(sample: str) -> str:
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=[',',';','\t','|'])
+        return dialect.delimiter
+    except Exception:
+        return ';' if sample.count(';') > sample.count(',') else ','
+
+
+def read_text_or_csv(path: str):
+    encodings = ['utf-8-sig', 'utf-8', 'latin-1', 'cp1252']
+    for enc in encodings:
+        try:
+            with open(path, 'r', encoding=enc, newline='') as f:
+                sample = f.read(4096); f.seek(0)
+                delim = guess_delimiter(sample)
+                reader = csv.DictReader(f, delimiter=delim)
+                if reader.fieldnames:
+                    reader.fieldnames = [fn.strip().replace('\ufeff', '') for fn in reader.fieldnames]
+                for row in reader:
+                    clean = {}
+                    for k, v in row.items():
+                        if k is None: continue
+                        clean[k.strip().replace('\ufeff','')] = v
+                    yield clean
+            logging.info("Arquivo %s lido com codificação %s e delimitador '%s'", os.path.basename(path), enc, delim)
+            return
+        except UnicodeDecodeError:
+            continue
+        except Exception as e:
+            logging.warning("Falha ao ler %s com %s: %s", os.path.basename(path), enc, e)
+            continue
+    logging.error("Não foi possível ler o arquivo: %s", path)
+
+
+def format_header(ws, row_idx: int):
+    font = Font(bold=True, color="FFFFFF")
+    fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    align = Alignment(horizontal="center", vertical="center")
+    for col in range(1, ws.max_column + 1):
+        cell = ws.cell(row=row_idx, column=col)
+        cell.font = font
+        cell.fill = fill
+        cell.alignment = align
+
+
+def autofit_columns(ws, min_w=12, max_w=50):
+    for col in range(1, ws.max_column + 1):
+        letter = get_column_letter(col)
+        max_len = 0
+        for row in range(1, ws.max_row + 1):
+            v = ws.cell(row=row, column=col).value
+            if v is None: continue
+            max_len = max(max_len, len(str(v)))
+        ws.column_dimensions[letter].width = max(min_w, min(max_len + 2, max_w))
+
+
+def freeze_autofilter(ws, header_row: int = 1):
+    try:
+        if ws.max_row and ws.max_row >= header_row + 1 and ws.max_column and ws.max_column >= 1:
+            ws.auto_filter.ref = ws.dimensions
+        ws.freeze_panes = ws.cell(row=header_row+1, column=1)
+    except Exception:
+        pass
+
+
+def _wb_add_table(ws, header_row=1):
+    try:
+        min_rows = header_row + 1
+        if ws.max_row and ws.max_row >= min_rows and ws.max_column and ws.max_column >= 1:
+            ref = ws.dimensions
+            table = Table(displayName=f"T_{ws.title.replace(' ', '_')}", ref=ref)
+            style = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False)
+            table.tableStyleInfo = style
+            ws.add_table(table)
+    except Exception:
+        pass
+    freeze_autofilter(ws, header_row)
+
+
+def safe_save_workbook(wb: Workbook, desired_path: str) -> str:
+    if not desired_path.lower().endswith(".xlsx"):
+        desired_path += ".xlsx"
+    desired_dir = os.path.dirname(desired_path) or os.getcwd()
+    try:
+        os.makedirs(desired_dir, exist_ok=True)
+    except Exception:
+        pass
+    base_name = os.path.basename(desired_path)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = os.path.join(td, f"tmp_{base_name}")
+        wb.save(tmp_path)
+        try:
+            if os.path.exists(desired_path):
+                try: os.remove(desired_path)
+                except Exception: pass
+            shutil.move(tmp_path, desired_path)
+            return desired_path
+        except PermissionError as e:
+            logging.warning("Sem permissão para gravar em %s: %s", desired_path, e)
+        except Exception as e:
+            logging.warning("Falha ao mover para %s: %s", desired_path, e)
+        # Fallbacks
+        try:
+            desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+            os.makedirs(desktop, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            alt_path = os.path.join(desktop, base_name.replace(".xlsx", f"_{stamp}.xlsx"))
+            shutil.move(tmp_path, alt_path)
+            return alt_path
+        except Exception:
+            alt_path2 = os.path.join(os.getcwd(), base_name)
+            shutil.move(tmp_path, alt_path2)
+            return alt_path2
+
+
+def safe_save_csv(rows, headers, desired_path: str) -> str:
+    if not desired_path.lower().endswith(".csv"):
+        desired_path += ".csv"
+    desired_dir = os.path.dirname(desired_path) or os.getcwd()
+    try:
+        os.makedirs(desired_dir, exist_ok=True)
+    except Exception:
+        pass
+    base_name = os.path.basename(desired_path)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = os.path.join(td, f"tmp_{base_name}")
+        with open(tmp_path, 'w', encoding='utf-8-sig', newline='') as f:
+            w = csv.writer(f, delimiter=';')
+            w.writerow(headers)
+            for r in rows:
+                w.writerow(r)
+        try:
+            if os.path.exists(desired_path):
+                try: os.remove(desired_path)
+                except Exception: pass
+            shutil.move(tmp_path, desired_path)
+            return desired_path
+        except PermissionError as e:
+            logging.warning("Sem permissão para gravar CSV em %s: %s", desired_path, e)
+        except Exception as e:
+            logging.warning("Falha ao mover CSV para %s: %s", desired_path, e)
+        # Fallbacks
+        try:
+            desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+            os.makedirs(desktop, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            alt_path = os.path.join(desktop, base_name.replace(".csv", f"_{stamp}.csv"))
+            shutil.move(tmp_path, alt_path)
+            return alt_path
+        except Exception:
+            alt_path2 = os.path.join(os.getcwd(), base_name)
+            shutil.move(tmp_path, alt_path2)
+            return alt_path2
+
+
+# ---------------------- Parsing de datas ----------------------
+def parse_user_date(text: str):
+    """Aceita dd/mm/aa ou dd/mm/aaaa. Retorna date ou None."""
+    if not text: return None
+    text = text.strip()
+    for fmt in ("%d/%m/%y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except Exception:
+            continue
+    return None
+
+
+def try_parse_date_from_filename(filename: str, regex_date: str | None):
+    name = os.path.basename(filename)
+    base = os.path.splitext(name)[0]
+    if regex_date:
+        m = re.search(regex_date, base)
+        if m:
+            txt = m.group(1) if m.groups() else m.group(0)
+            for fmt in ("%Y-%m-%d","%d-%m-%Y","%d_%m_%Y","%Y%m%d","%d%m%Y","%d-%m-%Y_%H-%M-%S","%Y-%m-%d_%H-%M-%S"):
+                try:
+                    return datetime.strptime(txt, fmt).strftime("%Y-%m-%d")
+                except Exception:
+                    continue
+            return txt
+    for pat, fmt in [
+        (r"(20\d{2}-\d{2}-\d{2})", "%Y-%m-%d"),
+        (r"(20\d{2}\d{2}\d{2})", "%Y%m%d"),
+        (r"(\d{2}-\d{2}-20\d{2})", "%d-%m-%Y"),
+        (r"(\d{2}_\d{2}_20\d{2})", "%d_%m_%Y"),
+    ]:
+        m = re.search(pat, base)
+        if m:
+            txt = m.group(1)
+            try:
+                dt = datetime.strptime(txt, fmt)
+                return dt.strftime("%Y-%m-%d")
+            except Exception:
+                pass
+    return base
+
+
+def dataid_to_date(data_id: str):
+    """Tenta extrair um objeto date a partir do data_id produzido do nome do arquivo."""
+    if not data_id:
+        return None
+    for fmt in ("%Y-%m-%d","%d-%m-%Y","%d/%m/%Y","%Y/%m/%d","%Y%m%d","%d%m%Y"):
+        try:
+            return datetime.strptime(data_id, fmt).date()
+        except Exception:
+            continue
+    m = re.search(r"(20\d{2}-\d{2}-\d{2})", data_id)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except Exception:
+            return None
+    return None
+
+
+def parse_date_to_week(data_id: str):
+    if not data_id: return ("","","")
+    dt = dataid_to_date(data_id)
+    if dt is None:
+        return ("","",data_id)
+    iso_year, iso_week, _ = dt.isocalendar()
+    etiqueta = f"{iso_year}-W{iso_week:02d}"
+    return (iso_year, iso_week, etiqueta)
+
+
+# ---------------------- Lista de turma ----------------------
+def load_classlist(path: str):
+    if path is None or not os.path.exists(path): return OrderedDict()
+    ext = os.path.splitext(path)[1].lower(); dados = []
+    try:
+        if ext in (".csv",".txt"):
+            with open(path, 'r', encoding='utf-8-sig', newline='') as f:
+                sample = f.read(4096); f.seek(0)
+                delim = guess_delimiter(sample)
+                rdr = csv.DictReader(f, delimiter=delim); dados = list(rdr)
+        elif ext in (".xlsx",".xls"):
+            if pd is None: raise RuntimeError("Pandas não disponível para ler Excel.")
+            df = pd.read_excel(path, dtype=str); dados = df.to_dict(orient="records")
+        else:
+            raise RuntimeError("Formato de lista não suportado: %s" % ext)
+        out = OrderedDict()
+        for row in dados:
+            keys = {k.strip().lower(): (row[k] if row[k] is not None else "") for k in row.keys() if k}
+            mat = None
+            for k in ("matrícula","matricula","id","registro"):
+                if k in keys: mat = str(keys[k]).strip(); break
+            nome = ""
+            for k in ("nome","aluno","estudante"):
+                if k in keys: nome = str(keys[k]).strip(); break
+            if mat: out[mat] = nome
+        logging.info("Lista de turma carregada: %d alunos", len(out)); return out
+    except Exception as e:
+        logging.error("Erro ao ler lista de turma '%s': %s", path, e); return OrderedDict()
+
+
+# ---------------------- Núcleo ----------------------
+class CompiladorFaltasCore:
+    def __init__(self, pasta_arquivos: str, limiar_min: float = 45.0,
+                 regex_data: str | None = None, lista_turma_path: str | None = None,
+                 turma_padrao: str = "", regex_turma: str | None = None,
+                 inicio=None, fim=None):
+        self.pasta_arquivos = pasta_arquivos
+        self.limiar = float(limiar_min)
+        self.regex_data = regex_data
+        self.lista_turma = load_classlist(lista_turma_path)
+        self.turma_padrao = turma_padrao
+        self.regex_turma = regex_turma
+        self.inicio = inicio
+        self.fim = fim
+
+        self.dados_presenca = defaultdict(list)
+        self.dados_permanencia = []
+        self.datas_processadas = set()
+        self.semanas_processadas = set()
+
+    def _dentro_intervalo(self, data_id: str) -> bool:
+        if self.inicio is None and self.fim is None:
+            return True
+        dt = dataid_to_date(data_id)
+        if dt is None:
+            logging.warning("Não foi possível inferir data para filtrar: '%s' (incluído mesmo assim).", data_id)
+            return True
+        if self.inicio and dt < self.inicio:
+            return False
+        if self.fim and dt > self.fim:
+            return False
+        return True
+
+    def ler_arquivos(self):
+        arquivos = sorted(glob.glob(os.path.join(self.pasta_arquivos, "*.txt")) +
+                          glob.glob(os.path.join(self.pasta_arquivos, "*.csv")))
+        if not arquivos:
+            logging.warning("Nenhum arquivo .txt/.csv encontrado em: %s", self.pasta_arquivos); return
+        logging.info("Encontrados %d arquivos para processar.", len(arquivos))
+        for arq in arquivos:
+            self._processar_arquivo(arq)
+
+    def _processar_arquivo(self, path: str):
+        nome = os.path.basename(path)
+        data_id = try_parse_date_from_filename(nome, self.regex_data)
+        if not self._dentro_intervalo(data_id):
+            logging.info("Ignorando por fora do intervalo: %s", nome)
+            return
+        turma_from_name = self._try_parse_turma_from_filename(nome)
+        for row in read_text_or_csv(path):
+            if row is None: continue
+            self._processar_linha(row, data_id, turma_from_name)
+
+    def _try_parse_turma_from_filename(self, filename: str) -> str:
+        base = os.path.splitext(os.path.basename(filename))[0]
+        if self.regex_turma:
+            m = re.search(self.regex_turma, base)
+            if m: return m.group(1) if m.groups() else m.group(0)
+        return ""
+
+    def _processar_linha(self, linha: dict, data_id: str, turma_from_name: str):
+        try:
+            matricula = None
+            for key in ('Matrícula','Matricula','matrícula','matricula','ID','id','Registro','registro'):
+                if key in linha and linha[key]: matricula = str(linha[key]).strip(); break
+            if not matricula: return
+
+            nome = ""
+            for key in ('Nome','nome','Aluno','aluno','Estudante','estudante'):
+                if key in linha and linha[key]: nome = str(linha[key]).strip(); break
+            if not nome and self.lista_turma and matricula in self.lista_turma: nome = self.lista_turma[matricula]
+
+            turma = ""
+            for key in ('Turma','turma','Classe','classe','Disciplina','disciplina'):
+                if key in linha and linha[key]: turma = str(linha[key]).strip(); break
+            if not turma: turma = turma_from_name or self.turma_padrao or ""
+
+            permanencia_str = None
+            for key in ('Permanencia','Permanência','permanencia','permanência','Tempo','tempo','Permanência (min)','Permanencia (min)'):
+                if key in linha:
+                    permanencia_str = linha[key]
+                    break
+            if permanencia_str is None or str(permanencia_str).strip() == "": return
+            try:
+                permanencia = float(str(permanencia_str).replace(',', '.'))
+            except Exception:
+                m = re.search(r"[\d,.]+", str(permanencia_str)); permanencia = float(m.group(0).replace(',', '.')) if m else 0.0
+
+            entrada = ""
+            for key in ('Entrada','entrada','Hora','hora','CheckIn','checkin','Início','inicio','Inicio'):
+                if key in linha and linha[key]: entrada = str(linha[key]).strip(); break
+
+            saida = ""
+            for key in ('Saída','saida','Saida','CheckOut','checkout','Fim','fim','Término','termino','Termino'):
+                if key in linha and linha[key]: saida = str(linha[key]).strip(); break
+
+            ano_iso, semana_iso, etiqueta = parse_date_to_week(data_id)
+            if data_id: self.datas_processadas.add(data_id)
+            if etiqueta: self.semanas_processadas.add(etiqueta)
+
+            if permanencia > 0:
+                rec = {
+                    'matricula': matricula,
+                    'nome': nome,
+                    'data': data_id,
+                    'entrada': entrada,
+                    'saida': saida,
+                    'tempo_permanencia': permanencia,
+                    'turma': turma,
+                    'ano_iso': ano_iso,
+                    'semana_iso': semana_iso,
+                    'etiqueta_semana': etiqueta
+                }
+                self.dados_permanencia.append(rec)
+                if permanencia >= self.limiar:
+                    self.dados_presenca[matricula].append({'data': data_id,'nome': nome,'turma': turma,
+                                                           'tempo_permanencia': permanencia,'presente': True})
+        except Exception as e:
+            logging.warning("Erro ao processar linha: %s | Erro: %s", linha, e)
+
+    # --------- Abas ---------
+    def _gerar_resumo_presencas(self, wb):
+        ws = wb.create_sheet("Resumo de Presenças")
+        ws.append(["Matrícula","Nome","Número de Presenças (≥ {} min)".format(self.limiar)])
+        for matricula in sorted(self.dados_presenca.keys()):
+            presencas = self.dados_presenca[matricula]; num = len(presencas)
+            nome = presencas[0].get('nome',"") if presencas else ""; ws.append([matricula, nome, num])
+        format_header(ws, 1); autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+
+    def _gerar_detalhamento(self, wb):
+        ws = wb.create_sheet("Detalhamento de Permanência")
+        ws.append(["Matrícula","Nome","Turma","Data","Ano ISO","Semana ISO","Semana (ISO-YYYY-Www)","Entrada","Saída","Tempo de Permanência (min)"])
+        for reg in sorted(self.dados_permanencia, key=lambda x: (x['turma'], x['matricula'], str(x['data']))):
+            ws.append([reg['matricula'], reg['nome'], reg.get('turma',''), reg['data'], reg.get('ano_iso',''), reg.get('semana_iso',''),
+                       reg.get('etiqueta_semana',''), reg.get('entrada',''), reg.get('saida',''), round(reg['tempo_permanencia'],2)])
+        format_header(ws, 1)
+        for col in (4,5,6,7,8,10):
+            for r in range(2, ws.max_row+1): ws.cell(row=r, column=col).alignment = Alignment(horizontal="center")
+        autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+
+    def _gerar_mapa_presencas(self, wb):
+        datas = sorted(self.datas_processadas)
+        alunos = sorted(set(list(self.dados_presenca.keys()) + [d['matricula'] for d in self.dados_permanencia]))
+        pres_set = set(); nome_por_mat = {}; turma_por_mat = {}
+        for mat, entradas in self.dados_presenca.items():
+            for e in entradas:
+                pres_set.add((mat, e['data']))
+                if e.get('turma'): turma_por_mat[mat] = e['turma']
+                if e.get('nome'): nome_por_mat[mat] = e['nome']
+        for r in self.dados_permanencia:
+            if r.get('nome') and r['matricula'] not in nome_por_mat: nome_por_mat[r['matricula']] = r['nome']
+            if r.get('turma') and r['matricula'] not in turma_por_mat: turma_por_mat[r['matricula']] = r['turma']
+        ws = wb.create_sheet("Mapa de Presenças")
+        header = ["Matrícula","Nome","Turma"] + datas + ["Total Presenças","Total Faltas","% Presença"]; ws.append(header)
+        for mat in alunos:
+            nome = nome_por_mat.get(mat, ""); turma = turma_por_mat.get(mat, "")
+            linha = [mat, nome, turma]; pres_count = 0
+            for d in datas:
+                presenca = 'P' if (mat, d) in pres_set else 'F'
+                if presenca == 'P': pres_count += 1
+                linha.append(presenca)
+            total_datas = len(datas); faltas = total_datas - pres_count if total_datas > 0 else 0
+            perc = (pres_count/total_datas)*100 if total_datas > 0 else 0.0; linha += [pres_count, faltas, round(perc,1)]
+            ws.append(linha)
+        format_header(ws, 1)
+        for col_idx in range(4, 4 + len(datas) + 3):
+            for row_idx in range(2, ws.max_row + 1): ws.cell(row=row_idx, column=col_idx).alignment = Alignment(horizontal="center")
+        autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+
+    def _gerar_datas(self, wb):
+        ws = wb.create_sheet("Datas Processadas"); ws.append(["#","Identificador de Data/Arquivo"])
+        for i, d in enumerate(sorted(self.datas_processadas), start=1): ws.append([i, d])
+        format_header(ws, 1); autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+
+    def _gerar_pivot_semanal(self, wb):
+        semanas = sorted([r['etiqueta_semana'] for r in self.dados_permanencia if r.get('etiqueta_semana')])
+        semanas = sorted(list(set(semanas)))
+        soma = defaultdict(lambda: defaultdict(float)); meta = {}
+        for r in self.dados_permanencia:
+            sem = r.get('etiqueta_semana',''); 
+            if not sem: continue
+            key = (r.get('turma',''), r['matricula'], r.get('nome',''))
+            soma[key][sem] += float(r.get('tempo_permanencia', 0.0)); meta[key] = key
+        ws = wb.create_sheet("Permanência por Semana")
+        header = ["Turma","Matrícula","Nome"] + semanas + ["Total (min)"]; ws.append(header)
+        for key in sorted(meta.keys(), key=lambda x: (x[0], x[1])):
+            turma, mat, nome = key; linha = [turma, mat, nome]; total = 0.0
+            for s in semanas:
+                val = round(soma[key].get(s, 0.0), 2); total += val; linha.append(val)
+            linha.append(round(total,2)); ws.append(linha)
+        format_header(ws, 1)
+        for col_idx in range(4, 4 + len(semanas) + 1):
+            for row_idx in range(2, ws.max_row + 1): ws.cell(row=row_idx, column=col_idx).alignment = Alignment(horizontal="center")
+        autofit_columns(ws); _wb_add_table(ws, header_row=1); return ws
+
+    def export_csv_concatenado(self, desired_csv_path: str | None) -> str:
+        headers = ["Matrícula","Nome","Turma","Data","Semana ISO","Entrada","Saída","Tempo de Permanência (min)"]
+        rows = []
+        for reg in sorted(self.dados_permanencia, key=lambda x: (x['turma'], x['matricula'], str(x['data']))):
+            rows.append([
+                reg['matricula'],
+                reg.get('nome',''),
+                reg.get('turma',''),
+                reg.get('data',''),
+                reg.get('semana_iso',''),
+                reg.get('entrada',''),
+                reg.get('saida',''),
+                round(reg.get('tempo_permanencia',0.0),2)
+            ])
+        if desired_csv_path is None:
+            desired_csv_path = os.path.join(self.pasta_arquivos, "relatorios_faltas_v5.csv")
+        final_csv = safe_save_csv(rows, headers, desired_csv_path)
+        logging.info("CSV salvo em: %s", final_csv)
+        return final_csv
+
+    def gerar_relatorios(self, arquivo_saida_xlsx: str | None = None, arquivo_saida_csv: str | None = None):
+        if arquivo_saida_xlsx is None:
+            arquivo_saida_xlsx = os.path.join(self.pasta_arquivos, "relatorios_faltas_v5.xlsx")
+        csv_final = self.export_csv_concatenado(arquivo_saida_csv)
+        logging.info("Gerando XLSX: %s", arquivo_saida_xlsx)
+        wb = Workbook(); std = wb.active; wb.remove(std)
+        self._gerar_resumo_presencas(wb)
+        self._gerar_detalhamento(wb)
+        self._gerar_mapa_presencas(wb)
+        self._gerar_datas(wb)
+        self._gerar_pivot_semanal(wb)
+        xlsx_final = safe_save_workbook(wb, arquivo_saida_xlsx)
+        logging.info("✅ Excel salvo em: %s", xlsx_final)
+        return xlsx_final, csv_final
+
+    def processar(self, arquivo_saida_xlsx: str | None = None, arquivo_saida_csv: str | None = None):
+        logging.info("=== COMPILADOR DE FALTAS v5 (Core) ===")
+        self.ler_arquivos()
+        logging.info("Datas: %d | Semanas: %d | Registros permanência: %d",
+                     len(self.datas_processadas), len(self.semanas_processadas), len(self.dados_permanencia))
+        return self.gerar_relatorios(arquivo_saida_xlsx, arquivo_saida_csv)
+
+
+# ---------------------- GUI ----------------------
+class AppGUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Compilador de Faltas – v5 (GUI)")
+        self.geometry("760x380")
+        self.resizable(False, False)
+
+        tk.Label(self, text="Pasta com arquivos .txt/.csv de entrada:").pack(anchor="w", padx=16, pady=(16, 4))
+        frame1 = tk.Frame(self); frame1.pack(fill="x", padx=16)
+        self.var_pasta = tk.StringVar()
+        tk.Entry(frame1, textvariable=self.var_pasta).pack(side="left", fill="x", expand=True)
+        tk.Button(frame1, text="Procurar...", command=self._browse_pasta).pack(side="left", padx=(8,0))
+
+        tk.Label(self, text="Lista de turma (CSV/XLSX) – opcional:").pack(anchor="w", padx=16, pady=(12, 4))
+        frame2 = tk.Frame(self); frame2.pack(fill="x", padx=16)
+        self.var_lista = tk.StringVar()
+        tk.Entry(frame2, textvariable=self.var_lista).pack(side="left", fill="x", expand=True)
+        tk.Button(frame2, text="Procurar...", command=self._browse_lista).pack(side="left", padx=(8,0))
+
+        frame_regex = tk.Frame(self); frame_regex.pack(fill="x", padx=16, pady=(12, 4))
+        tk.Label(frame_regex, text="Regex Data (opcional):").grid(row=0, column=0, sticky="w")
+        self.var_regex_data = tk.StringVar()
+        tk.Entry(frame_regex, textvariable=self.var_regex_data, width=28).grid(row=0, column=1, sticky="w", padx=(8,16))
+        tk.Label(frame_regex, text="Regex Turma (opcional):").grid(row=0, column=2, sticky="w")
+        self.var_regex_turma = tk.StringVar()
+        tk.Entry(frame_regex, textvariable=self.var_regex_turma, width=24).grid(row=0, column=3, sticky="w", padx=(8,0))
+
+        frame_opts = tk.Frame(self); frame_opts.pack(fill="x", padx=16, pady=(8, 4))
+        tk.Label(frame_opts, text="Limiar (min):").grid(row=0, column=0, sticky="w")
+        self.var_limiar = tk.StringVar(value="45")
+        tk.Entry(frame_opts, textvariable=self.var_limiar, width=8).grid(row=0, column=1, sticky="w", padx=(6,16))
+        tk.Label(frame_opts, text="Turma padrão (se não houver):").grid(row=0, column=2, sticky="w")
+        self.var_turma = tk.StringVar(value="")
+        tk.Entry(frame_opts, textvariable=self.var_turma, width=18).grid(row=0, column=3, sticky="w", padx=(6,0))
+
+        frame_dates = tk.Frame(self); frame_dates.pack(fill="x", padx=16, pady=(8, 4))
+        tk.Label(frame_dates, text="Data Início (dd/mm/aa):").grid(row=0, column=0, sticky="w")
+        self.var_inicio = tk.StringVar(value="")
+        tk.Entry(frame_dates, textvariable=self.var_inicio, width=12).grid(row=0, column=1, sticky="w", padx=(6,16))
+        tk.Label(frame_dates, text="Data Fim (dd/mm/aa):").grid(row=0, column=2, sticky="w")
+        self.var_fim = tk.StringVar(value="")
+        tk.Entry(frame_dates, textvariable=self.var_fim, width=12).grid(row=0, column=3, sticky="w", padx=(6,0))
+        tk.Label(frame_dates, text="(deixe em branco para não filtrar)").grid(row=0, column=4, sticky="w", padx=(12,0))
+
+        tk.Label(self, text="Salvar XLSX como:").pack(anchor="w", padx=16, pady=(12, 4))
+        frame3 = tk.Frame(self); frame3.pack(fill="x", padx=16)
+        self.var_saida_xlsx = tk.StringVar(value="relatorios_faltas_v5.xlsx")
+        tk.Entry(frame3, textvariable=self.var_saida_xlsx).pack(side="left", fill="x", expand=True)
+        tk.Button(frame3, text="Escolher...", command=self._browse_saida_xlsx).pack(side="left", padx=(8,0))
+
+        tk.Label(self, text="Salvar CSV concatenado como:").pack(anchor="w", padx=16, pady=(12, 4))
+        frame4 = tk.Frame(self); frame4.pack(fill="x", padx=16)
+        self.var_saida_csv = tk.StringVar(value="relatorios_faltas_v5.csv")
+        tk.Entry(frame4, textvariable=self.var_saida_csv).pack(side="left", fill="x", expand=True)
+        tk.Button(frame4, text="Escolher...", command=self._browse_saida_csv).pack(side="left", padx=(8,0))
+
+        frame_btn = tk.Frame(self); frame_btn.pack(fill="x", padx=16, pady=16)
+        tk.Button(frame_btn, text="Executar", command=self._run).pack(side="left")
+        tk.Button(frame_btn, text="Sair", command=self.destroy).pack(side="right")
+
+    def _browse_pasta(self):
+        folder = filedialog.askdirectory(title="Selecione a pasta com os .txt/.csv")
+        if folder: self.var_pasta.set(folder)
+
+    def _browse_lista(self):
+        fpath = filedialog.askopenfilename(title="Selecione a lista de turma (CSV/XLSX)",
+                                           filetypes=[("Planilhas", "*.csv;*.xlsx;*.xls"), ("Todos", "*.*")])
+        if fpath: self.var_lista.set(fpath)
+
+    def _browse_saida_xlsx(self):
+        fpath = filedialog.asksaveasfilename(title="Salvar relatório XLSX como",
+                                             defaultextension=".xlsx",
+                                             filetypes=[("Excel", "*.xlsx")],
+                                             initialfile=self.var_saida_xlsx.get() or "relatorios_faltas_v5.xlsx")
+        if fpath: self.var_saida_xlsx.set(fpath)
+
+    def _browse_saida_csv(self):
+        fpath = filedialog.asksaveasfilename(title="Salvar CSV concatenado como",
+                                             defaultextension=".csv",
+                                             filetypes=[("CSV", "*.csv")],
+                                             initialfile=self.var_saida_csv.get() or "relatorios_faltas_v5.csv")
+        if fpath: self.var_saida_csv.set(fpath)
+
+    def _run(self):
+        pasta = self.var_pasta.get().strip()
+        if not pasta or not os.path.exists(pasta):
+            messagebox.showerror("Erro", "Informe uma pasta válida de entrada.")
+            return
+        try:
+            limiar = float(self.var_limiar.get().strip() or "45")
+        except Exception:
+            messagebox.showerror("Erro", "Limiar inválido. Use um número (ex.: 45).")
+            return
+
+        lista = self.var_lista.get().strip() or None
+        regex_data = self.var_regex_data.get().strip() or None
+        regex_turma = self.var_regex_turma.get().strip() or None
+        turma_padrao = self.var_turma.get().strip() or ""
+
+        inicio_txt = self.var_inicio.get().strip()
+        fim_txt = self.var_fim.get().strip()
+        inicio = parse_user_date(inicio_txt) if inicio_txt else None
+        fim = parse_user_date(fim_txt) if fim_txt else None
+        if inicio_txt and inicio is None:
+            messagebox.showerror("Erro", "Data Início inválida. Use dd/mm/aa ou dd/mm/aaaa.")
+            return
+        if fim_txt and fim is None:
+            messagebox.showerror("Erro", "Data Fim inválida. Use dd/mm/aa ou dd/mm/aaaa.")
+            return
+        if inicio and fim and inicio > fim:
+            messagebox.showerror("Erro", "Data Início não pode ser maior que Data Fim.")
+            return
+
+        saida_xlsx = self.var_saida_xlsx.get().strip() or os.path.join(pasta, "relatorios_faltas_v5.xlsx")
+        saida_csv = self.var_saida_csv.get().strip() or os.path.join(pasta, "relatorios_faltas_v5.csv")
+
+        setup_logging(pasta)
+
+        comp = CompiladorFaltasCore(
+            pasta_arquivos=pasta,
+            limiar_min=limiar,
+            regex_data=regex_data,
+            lista_turma_path=lista,
+            turma_padrao=turma_padrao,
+            regex_turma=regex_turma,
+            inicio=inicio,
+            fim=fim
+        )
+
+        try:
+            xlsx_path, csv_path = comp.processar(arquivo_saida_xlsx=saida_xlsx, arquivo_saida_csv=saida_csv)
+            messagebox.showinfo("Concluído", f"Relatórios gerados!\nXLSX:\n{xlsx_path}\nCSV:\n{csv_path}")
+        except Exception as e:
+            logging.exception("Falha ao processar: %s", e)
+            messagebox.showerror("Erro", f"Ocorreu um erro ao gerar o relatório:\n{e}")
+
+
+def main():
+    app = AppGUI()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
